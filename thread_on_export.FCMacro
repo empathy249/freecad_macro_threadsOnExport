@@ -1,0 +1,323 @@
+import FreeCAD as App
+import FreeCADGui as Gui
+import Mesh
+import os
+import time
+
+DOC = App.ActiveDocument
+
+if DOC is None:
+    raise Exception("No active FreeCAD document is open.")
+
+# ============================================================
+# SETTINGS
+# ============================================================
+
+EXPORT_SELECTED_ONLY = False
+EXPORT_FOLDER = os.path.expanduser("~/Downloads")
+EXPORT_EXTENSION = ".3mf"
+
+# ============================================================
+# EXPORT NAME
+# ============================================================
+
+def get_document_export_name():
+    if DOC.FileName:
+        base = os.path.splitext(os.path.basename(DOC.FileName))[0]
+    else:
+        base = DOC.Label or DOC.Name or "FreeCAD_export"
+
+    safe = "".join(c for c in base if c not in r'\/:*?"<>|').strip()
+
+    if not safe:
+        safe = "FreeCAD_export"
+
+    return safe + EXPORT_EXTENSION
+
+
+# ============================================================
+# COLLECT EXPORT OBJECTS
+# ============================================================
+
+def collect_objects_to_export():
+    if EXPORT_SELECTED_ONLY:
+        selected = Gui.Selection.getSelection()
+        if not selected:
+            raise Exception("No objects selected.")
+        return selected
+
+    export_objs = []
+
+    # Prefer exporting visible Bodies/Parts, not individual Hole features.
+    for obj in DOC.Objects:
+        try:
+            if hasattr(obj, "ViewObject") and not obj.ViewObject.Visibility:
+                continue
+        except Exception:
+            pass
+
+        type_id = getattr(obj, "TypeId", "")
+
+        if (
+            type_id == "PartDesign::Body"
+            or type_id == "App::Part"
+            or type_id.startswith("Part::")
+        ):
+            if hasattr(obj, "Shape"):
+                try:
+                    if not obj.Shape.isNull():
+                        export_objs.append(obj)
+                except Exception:
+                    pass
+
+    # Fallback: export all visible shapes
+    if not export_objs:
+        for obj in DOC.Objects:
+            try:
+                if hasattr(obj, "ViewObject") and not obj.ViewObject.Visibility:
+                    continue
+            except Exception:
+                pass
+
+            if hasattr(obj, "Shape"):
+                try:
+                    if not obj.Shape.isNull():
+                        export_objs.append(obj)
+                except Exception:
+                    pass
+
+    if not export_objs:
+        raise Exception("No visible shape objects found to export.")
+
+    return export_objs
+
+
+# ============================================================
+# FIND HOLE FEATURES
+# ============================================================
+
+def is_hole_feature(obj):
+    type_id = getattr(obj, "TypeId", "").lower()
+    return "hole" in type_id
+
+
+def get_enum_values(obj, prop):
+    """
+    Different FreeCAD builds expose enumeration options differently.
+    Try all known access methods.
+    """
+    values = []
+
+    # Method 1
+    try:
+        values = list(obj.getEnumerationsOfProperty(prop))
+        if values:
+            return values
+    except Exception:
+        pass
+
+    # Method 2
+    try:
+        values = list(obj.getEditorMode(prop))
+    except Exception:
+        pass
+
+    return []
+
+
+def print_full_hole_debug(obj):
+    App.Console.PrintMessage("\n----------------------------------------\n")
+    App.Console.PrintMessage(f"HOLE FEATURE: {obj.Label}\n")
+    App.Console.PrintMessage(f"Name: {obj.Name}\n")
+    App.Console.PrintMessage(f"TypeId: {getattr(obj, 'TypeId', '')}\n")
+
+    for prop in obj.PropertiesList:
+        try:
+            value = getattr(obj, prop)
+        except Exception:
+            continue
+
+        if (
+            "hole" in prop.lower()
+            or "thread" in prop.lower()
+            or "type" in prop.lower()
+            or "size" in prop.lower()
+            or "standard" in prop.lower()
+            or "diameter" in prop.lower()
+        ):
+            App.Console.PrintMessage(f"  {prop} = {value}\n")
+
+            try:
+                enums = obj.getEnumerationsOfProperty(prop)
+                if enums:
+                    App.Console.PrintMessage(f"    enum options: {list(enums)}\n")
+            except Exception:
+                pass
+
+
+# ============================================================
+# SWITCH TO MODELED THREAD
+# ============================================================
+
+def enable_modeled_threads_temporarily():
+    original_values = []
+    found_holes = 0
+    changed_count = 0
+
+    for obj in DOC.Objects:
+        if not is_hole_feature(obj):
+            continue
+
+        found_holes += 1
+        print_full_hole_debug(obj)
+
+        props = getattr(obj, "PropertiesList", [])
+
+        # Look at every property and find enum options containing "Modeled thread"
+        for prop in props:
+            try:
+                old_value = getattr(obj, prop)
+            except Exception:
+                continue
+
+            # Try enum options first
+            enum_options = []
+            try:
+                enum_options = list(obj.getEnumerationsOfProperty(prop))
+            except Exception:
+                enum_options = []
+
+            if enum_options:
+                modeled_options = [
+                    v for v in enum_options
+                    if "model" in str(v).lower() and "thread" in str(v).lower()
+                ]
+
+                if modeled_options:
+                    new_value = modeled_options[0]
+
+                    # Only change if not already modeled thread
+                    if str(old_value) != str(new_value):
+                        original_values.append((obj, prop, old_value))
+
+                        try:
+                            setattr(obj, prop, new_value)
+                            changed_count += 1
+                            App.Console.PrintMessage(
+                                f"CHANGED ENUM: {obj.Label}.{prop}: {old_value} -> {new_value}\n"
+                            )
+                        except Exception as e:
+                            App.Console.PrintWarning(
+                                f"FAILED changing {obj.Label}.{prop} to {new_value}: {e}\n"
+                            )
+                    else:
+                        App.Console.PrintMessage(
+                            f"Already modeled thread: {obj.Label}.{prop}\n"
+                        )
+
+            # Also try boolean ModelThread if present
+            if prop == "ModelThread":
+                try:
+                    old_bool = getattr(obj, prop)
+                    if old_bool is not True:
+                        original_values.append((obj, prop, old_bool))
+                        setattr(obj, prop, True)
+                        changed_count += 1
+                        App.Console.PrintMessage(
+                            f"CHANGED BOOL: {obj.Label}.ModelThread: {old_bool} -> True\n"
+                        )
+                except Exception as e:
+                    App.Console.PrintWarning(
+                        f"FAILED changing ModelThread on {obj.Label}: {e}\n"
+                    )
+
+            # Also try UpdateThread / UpdateThreadView if present
+            if prop in ["UpdateThread", "UpdateThreadView"]:
+                try:
+                    old_bool = getattr(obj, prop)
+                    if old_bool is not True:
+                        original_values.append((obj, prop, old_bool))
+                        setattr(obj, prop, True)
+                        changed_count += 1
+                        App.Console.PrintMessage(
+                            f"CHANGED BOOL: {obj.Label}.{prop}: {old_bool} -> True\n"
+                        )
+                except Exception as e:
+                    App.Console.PrintWarning(
+                        f"FAILED changing {prop} on {obj.Label}: {e}\n"
+                    )
+
+    return original_values, found_holes, changed_count
+
+
+# ============================================================
+# RESTORE
+# ============================================================
+
+def restore_original_values(original_values):
+    for obj, prop, old_value in reversed(original_values):
+        try:
+            setattr(obj, prop, old_value)
+            App.Console.PrintMessage(
+                f"RESTORED: {obj.Label}.{prop} -> {old_value}\n"
+            )
+        except Exception as e:
+            App.Console.PrintWarning(
+                f"FAILED restoring {obj.Label}.{prop}: {e}\n"
+            )
+
+
+# ============================================================
+# RUN
+# ============================================================
+
+export_filename = get_document_export_name()
+export_path = os.path.join(EXPORT_FOLDER, export_filename)
+
+App.Console.PrintMessage("\n========================================\n")
+App.Console.PrintMessage("ROBUST MODELED THREAD EXPORT STARTED\n")
+App.Console.PrintMessage("========================================\n")
+App.Console.PrintMessage(f"Export path: {export_path}\n")
+
+original_values = []
+
+try:
+    original_values, found_holes, changed_count = enable_modeled_threads_temporarily()
+
+    if found_holes == 0:
+        App.Console.PrintWarning("No Part Design Hole features found.\n")
+    elif changed_count == 0:
+        App.Console.PrintWarning(
+            "Hole features found, but no property was successfully changed to modeled thread.\n"
+        )
+    else:
+        App.Console.PrintMessage(
+            f"Changed {changed_count} property/properties to modeled thread.\n"
+        )
+
+    DOC.recompute()
+    Gui.updateGui()
+    time.sleep(0.5)
+    DOC.recompute()
+
+    objects_to_export = collect_objects_to_export()
+
+    App.Console.PrintMessage("\nObjects being exported:\n")
+    for obj in objects_to_export:
+        App.Console.PrintMessage(
+            f" - {obj.Label} | {getattr(obj, 'TypeId', '')}\n"
+        )
+
+    Mesh.export(objects_to_export, export_path)
+
+    App.Console.PrintMessage(f"\nExport complete:\n{export_path}\n")
+
+finally:
+    if original_values:
+        restore_original_values(original_values)
+        DOC.recompute()
+        Gui.updateGui()
+
+App.Console.PrintMessage("\n========================================\n")
+App.Console.PrintMessage("ROBUST MODELED THREAD EXPORT FINISHED\n")
+App.Console.PrintMessage("========================================\n")
